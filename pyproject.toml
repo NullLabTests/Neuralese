@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuralese"
+version = "0.2.0"
+description = "Externalizing latent reasoning via residual vector quantization codebooks for monitorability and experimentation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "NullLabTests"}]
+keywords = ["neuralese", "interpretability", "rvq", "latent-reasoning", "ai-safety"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.1.0",
+    "transformers>=4.40.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "datasets>=2.18.0",
+    "accelerate>=0.30.0",
+    "numpy",
+]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+neuralese = "neuralese.cli:main"
+
+[tool.setuptools]
+# model.py is the research core and stays at the repository root. Installing it
+# as a top-level module lets the packaged CLI import it after `pip install -e .`.
+py-modules = ["model", "dataloader", "optimizer", "train"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["neuralese*"]
