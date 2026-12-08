@@ -2,20 +2,155 @@
 
 **Externalizing Latent Reasoning for Monitorability, Red-Teaming, and Mechanistic Experimentation**
 
+[![CI](https://github.com/NullLabTests/Neuralese/actions/workflows/ci.yml/badge.svg)](https://github.com/NullLabTests/Neuralese/actions/workflows/ci.yml)
 ![status: research preview](https://img.shields.io/badge/status-research%20preview-orange)
 ![python: 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![tool schema: v1](https://img.shields.io/badge/tool%20schema-neuralese.tool.v1-2f81f7)
 ![license: MIT](https://img.shields.io/badge/license-MIT-green)
 
-A research harness for converting the normally internal residual-stream / continuous-latent representations of language models into an explicit, addressable, discrete codebook language.
+A research harness that turns a continuous residual-stream representation into
+an explicit stack of residual-vector-quantization (RVQ) codes — then lets you
+inspect, decode, and measure those codes from Python, the CLI, or an MCP tool
+server.
+
+```text
+text ──► IdeaEncoder ──► IdeaRVQ ──► [level 0 code, level 1 code, ...] ──► latent
+                                      inspect · reconstruct · fidelity
+```
 
 ![Neuralese Banner](banner.png)
 
-> **Neuralese** is the informal name for high-bandwidth information that models pass through residual streams or continuous hidden states instead of (or in addition to) human-readable tokens. This project makes a practical version of that channel externally usable: encode, inspect, reconstruct, and red-team latent codes.
+![Terminal demo: encode text, then measure latent fidelity](docs/demo.gif)
+
+> **Neuralese** is the informal name for high-bandwidth information that models
+> pass through residual streams or continuous hidden states instead of (or in
+> addition to) human-readable tokens. This project makes a practical version of
+> that channel externally usable: encode, inspect, reconstruct, and red-team
+> latent codes.
 
 > [!IMPORTANT]
-> **Research preview, not production readiness.** v0.2.0 ships a working encode → inspect → latent-reconstruct path, checkpoint loading, tests, and examples. It does **not** ship a text decoder, a trained release checkpoint, a monitor, or a control mechanism. The default model is deliberately untrained. Treat every code as an experimental measurement, not as ground truth about what a model is "thinking."
+> **Research preview, not production readiness.** v0.2.1 ships a working
+> encode → inspect → latent-reconstruct path, checkpoint loading, tests,
+> examples, and a tool/MCP surface. It does **not** ship a text decoder, a
+> trained release checkpoint, a monitor, or a control mechanism. The default
+> model is deliberately untrained. Treat every code as an experimental
+> measurement, not as ground truth about what a model is "thinking."
 
 ---
+
+## Quickstart (60 seconds)
+
+```bash
+git clone https://github.com/NullLabTests/Neuralese.git
+cd Neuralese
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+
+neuralese encode "The model reasons by passing residual vectors."
+```
+
+Real output from a fresh checkout (no checkpoint, CPU):
+
+```text
+Model: dummy (untrained) [calibrated] | device=cpu | vocab=50261 | RVQ=2x64 | compression=1:1 | tokenizer=gpt2_custom_tok
+Text: "The model reasons by passing residual vectors."
+Tokens: 8 content token(s) -> 10 encoder token(s); 10 query step(s)
+  step 00:   54,   37
+  step 01:   28,   37
+  step 02:   30,   37
+  step 03:   55,   37
+  step 04:   28,   54
+  step 05:   28,   37
+  step 06:   28,   37
+  step 07:   28,   11
+  step 08:   28,   53
+  step 09:   28,   53
+Commitment loss: 0.150964 | mean latent norm: 5.3960 | mean quantized norm: 4.1448
+```
+
+Now measure what survives quantization:
+
+```bash
+neuralese fidelity --text "How much latent information survives RVQ?"
+```
+
+```text
+Latent reconstruction fidelity:
+  MSE=0.077716  RMSE=0.278775  cosine=0.8864
+  relative L2=0.4657  variance explained=0.7748
+Codebook usage:
+  level 0: 4/64 unique, entropy=1.57 bits, perplexity=2.97
+  level 1: 5/64 unique, entropy=2.25 bits, perplexity=4.75
+```
+
+**Read that number honestly.** It is latent-space fidelity for a *calibrated
+but untrained* model: it measures how much of the encoder's own latent survives
+RVQ, not whether the codes carry learned meaning. A trained checkpoint is
+required before codebook semantics mean anything. The point of the quickstart is
+that the plumbing, metrics, and tool surface are real and runnable today.
+
+## Use it as a tool or skill
+
+The same five operations are exposed through three transports, all with the
+same versioned JSON envelope (`schema_version: "neuralese.tool.v1"`):
+
+| Operation | What it returns |
+| --- | --- |
+| `neuralese_encode` | RVQ codes per step and level, latent norms, commitment loss |
+| `neuralese_inspect` | codebook vector norms, nearest-other-code distance, coverage |
+| `neuralese_reconstruct` | a continuous latent from codes (**not text**) |
+| `neuralese_fidelity` | MSE / cosine / relative L2 / variance explained |
+| `neuralese_info` | model, tokenizer, quantizer, bandwidth configuration |
+
+### Python API
+
+```python
+from neuralese.tool import NeuraleseTool
+
+tool = NeuraleseTool(tokenizer="bytes")          # or checkpoint="model.pt"
+result = tool.call("neuralese_encode", {"text": "Agents exchange latents."})
+print(result["result"]["codes"])
+```
+
+### CLI JSON
+
+Every command has a JSON path, and the tool surface can be called directly:
+
+```bash
+neuralese schema --json
+neuralese call neuralese_encode --tokenizer bytes \
+  --arguments '{"text": "Agents exchange latents."}'
+```
+
+### MCP server
+
+The repo ships a dependency-free MCP stdio server, so an external agent harness
+can discover and call Neuralese without importing Python:
+
+```json
+{
+  "mcpServers": {
+    "neuralese": {
+      "command": "python",
+      "args": ["-m", "neuralese.mcp_server", "--tokenizer", "bytes"]
+    }
+  }
+}
+```
+
+```bash
+python examples/05_mcp_stdio.py     # end-to-end stdio handshake
+```
+
+### Agent skill
+
+```bash
+neuralese skill --copy-to .opencode/skill/neuralese
+```
+
+The manifest tells a calling agent when to use the tools, which claims are not
+allowed, and how to check whether it is looking at the untrained demo or a real
+checkpoint. See [`integrations/README.md`](integrations/README.md).
 
 ## Why this exists
 
@@ -43,6 +178,7 @@ The honest summary: **latent communication is real and measurable in small-scale
 - A real `IdeaEncoder → IdeaRVQ` path with a CLI, checkpoint loading, tests, and examples.
 - A way to turn text into multi-level codebook indices and decode those indices back into continuous latents.
 - A harness for nearest-code inspection, codebook utilization, reconstruction fidelity, and future latent interventions.
+- A tool surface: Python API, JSON CLI, dependency-free MCP server, and an installable agent skill manifest.
 - Small enough to run on a laptop CPU, with a deterministic dummy model for immediate experimentation.
 
 **This is not:**
@@ -61,7 +197,12 @@ Core components (see `model.py`):
 - **IdeaCodebook**: the discrete vocabulary of "idea" vectors, plus the `encode()` / `decode()` surface used by the CLI.
 - **Runtime layer** (`neuralese/runtime.py`): config, tokenizer handling, deterministic dummy model, checkpoint I/O, encode/decode/inspection metrics.
 
-The training path (`train.py` + `dataloader.py`) streams long documents (originally SlimPajama) and is retained as experimental research code. A custom GPT-2 tokenizer lives in `gpt2_custom_tok/`. The text decoder and the original end-to-end training loop are **not** complete; see [Limitations](#limitations-and-known-issues).
+The original training attempt is retained as a historical reference in
+`experimental/legacy_train.py`; it targets an older API and is **not runnable**.
+The working pieces (`dataloader.py` streaming loader, `optimizer.py`) remain at
+the repository root. A custom GPT-2 tokenizer lives in `gpt2_custom_tok/`. The
+text decoder and a matched end-to-end training loop are **not** complete; see
+[Limitations](#limitations-and-known-issues).
 
 ### Bandwidth intuition
 
@@ -85,11 +226,9 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-For the experimental training path (datasets / accelerate):
-
-```bash
-pip install -e ".[train]"
-```
+The optional `train` extra installs the streaming-data dependencies retained for
+future training work. There is no supported training command yet; see
+`experimental/README.md`.
 
 For tests:
 
@@ -134,34 +273,29 @@ neuralese reconstruct --text "Latent reconstruction" --output /tmp/latent.pt
 
 # Measure latent reconstruction fidelity and codebook usage
 neuralese fidelity --text "How much latent information survives RVQ?"
+
+# Harness-facing surface: schema, direct tool calls, skill install
+neuralese schema --json
+neuralese call neuralese_encode --tokenizer bytes \
+  --arguments '{"text": "Agents exchange latents."}'
+neuralese skill --copy-to .opencode/skill/neuralese
 ```
 
-### Example output
-
-```text
-$ neuralese encode "The model reasons by passing residual vectors." --tokenizer bytes
-neuralese: WARNING: No checkpoint supplied. Using a seeded, untrained dummy model: the codes
-are real RVQ outputs from IdeaRVQ, but they carry no learned semantics.
-Model: dummy (untrained) [calibrated] | device=cpu | vocab=260 | RVQ=4x64 | compression=1:4 | tokenizer=bytes
-Text: "The model reasons by passing residual vectors."
-Tokens: 46 content token(s) -> 48 encoder token(s); 12 query step(s)
-  step 00:   33,   47,   56,   60
-  step 01:   33,   47,    0,   60
-  step 02:   33,    9,   56,   60
-  ...
-Commitment loss: 0.002915 | mean latent norm: 1.0181 | mean quantized norm: 0.8377
-```
+### Inspect and reconstruct
 
 ```text
-$ neuralese fidelity --text "Fidelity test." --tokenizer bytes
-Latent reconstruction fidelity:
-  MSE=0.009107  RMSE=0.095432  cosine=0.7434
-  relative L2=0.6683  variance explained=0.5533
-Codebook usage:
-  level 0: 2/64 unique, entropy=1.00 bits, perplexity=2.00
-  ...
-Note: fidelity is latent-space; the text decoder is not implemented.
+$ neuralese reconstruct --codes 40,9,7,4 --tokenizer bytes
+Model: dummy (untrained) [calibrated] | device=cpu | vocab=260 | RVQ=2x64 | compression=1:1 | tokenizer=bytes
+Source: --codes
+Codes: 2 step(s) x 2 level(s) -> latent (2, 64)
+Mean latent norm: 3.9431
+Per-level contribution norms: 3.9146, 0.1446
+Note: this is a latent-space reconstruction; the text decoder is not implemented.
 ```
+
+The per-level norms make the residual structure visible: level 0 carries the
+dominant direction, and level 1 is a small correction. That is exactly what RVQ
+is supposed to do, and it is measurable rather than asserted.
 
 ### Checkpoints
 
@@ -182,6 +316,12 @@ python examples/02_reconstruct_latent.py
 
 # checkpoint creation + encode/inspect/reconstruct/fidelity through the CLI
 bash examples/03_checkpoint_cli.sh
+
+# harness-facing Python API: tool schema, encode, fidelity, reconstruct
+python examples/04_tool_call.py
+
+# end-to-end MCP stdio handshake + tool call
+python examples/05_mcp_stdio.py
 ```
 
 Pass `--checkpoint path.pt` to the Python examples to use a trained model.
@@ -191,6 +331,7 @@ Pass `--checkpoint path.pt` to the Python examples to use a trained model.
 ```text
 Neuralese/
 ├── banner.png
+├── CITATION.cff
 ├── LICENSE
 ├── README.md
 ├── AGENTS.md                  # Guidance for coding agents
@@ -198,22 +339,51 @@ Neuralese/
 ├── pyproject.toml
 ├── requirements.txt
 ├── model.py                   # IdeaEncoder / IdeaRVQ / IdeaCodebook
-├── train.py                   # Experimental training entry point
 ├── dataloader.py              # Packed streaming data path
 ├── optimizer.py               # Loss / optimizer / training loop
 ├── gpt2_custom_tok/           # Bundled GPT-2 tokenizer with <query>/<pad>/<bos>/<eos>
 ├── neuralese/
 │   ├── __init__.py
-│   ├── cli.py                 # encode / inspect / reconstruct / fidelity / checkpoint / info
-│   └── runtime.py             # config, tokenizer, dummy model, checkpoint I/O, metrics
+│   ├── cli.py                 # encode / inspect / reconstruct / fidelity / schema / call / skill
+│   ├── runtime.py             # config, tokenizer, dummy model, checkpoint I/O, metrics
+│   ├── tool.py                # stable Python tool surface + JSON schemas
+│   ├── mcp_server.py          # dependency-free MCP stdio server
+│   └── skill/SKILL.md         # installable agent skill manifest
+├── integrations/              # MCP config + integration notes
+├── docs/
+│   ├── demo.gif               # Terminal demo (encode -> fidelity)
+│   └── social-preview.png     # 1280x640 GitHub social preview
+├── experimental/
+│   ├── README.md              # why the legacy training path is quarantined
+│   └── legacy_train.py        # historical reference; exits with an explanation
 ├── tests/
 │   ├── test_quantizer.py      # RVQ mask, decode, init, dead-code reset
-│   └── test_cli.py            # end-to-end CLI and checkpoint roundtrip
+│   ├── test_cli.py            # end-to-end CLI and checkpoint roundtrip
+│   └── test_tool.py           # Python API, CLI JSON, MCP protocol
 └── examples/
     ├── 01_encode_inspect.py
     ├── 02_reconstruct_latent.py
-    └── 03_checkpoint_cli.sh
+    ├── 03_checkpoint_cli.sh
+    ├── 04_tool_call.py
+    └── 05_mcp_stdio.py
 ```
+
+## What changed in v0.2.1
+
+- **The first-run demo no longer collapses.** The untrained query-attention block
+  now gets a deterministic self-attention initialization, so the demo produces
+  varied codes instead of a wall of `0`s. Calibration text was lengthened so the
+  seeded codebooks are not built from duplicate samples. This is an
+  initialization fix, not training.
+- **Added a harness-facing tool surface.** `neuralese.tool` exposes five
+  operations with a versioned JSON envelope; `neuralese schema` and
+  `neuralese call` expose the same operations over the CLI.
+- **Added a dependency-free MCP server** (`python -m neuralese.mcp_server`) and
+  an installable agent skill manifest (`neuralese skill --copy-to ...`).
+- **Quarantined the broken training script.** `experimental/legacy_train.py`
+  now exits with an explanation instead of raising `ImportError`; the README and
+  `experimental/README.md` say exactly what is missing.
+- **Added CI, `CITATION.cff`, and a test badge.**
 
 ## What changed in v0.2.0
 
@@ -230,12 +400,12 @@ Neuralese/
 This is an intentionally honest list; the research notes are part of the project.
 
 1. **No text decoder.** `IdeaCodebook.forward()` raises `NotImplementedError` after the encoder/quantizer because the decoder is not implemented. `reconstruct` and `fidelity` operate in **latent space**. Do not describe the output as recovered text.
-2. **The default model is untrained.** Its codes are real RVQ outputs, but they carry no learned semantics. The calibration step only makes the codebook scale sensible; it does not train the encoder.
-3. **No release checkpoint is included.** You must train or provide one. The original training loop is incomplete and still targets an older `IdeaCodebook` signature.
+2. **The default model is untrained.** Its codes are real RVQ outputs, but they carry no learned semantics. The calibration step only makes the codebook scale sensible; the stabilization step only stops the untrained attention from averaging every position. Neither trains the encoder.
+3. **No release checkpoint is included and no training command is supported.** The legacy script is quarantined under `experimental/` because it targets an older API and imports a decoder that does not exist. Training a usable checkpoint is future work.
 4. **Remaining model TODOs.** Query-injection ergonomics and full attention-mask materialization still need work. The encoder currently runs the backbone bidirectionally; see the notes at the top of `model.py`.
 5. **Codebook utilization is not quality.** Unique-code counts and entropy are diagnostics, not proof that a latent factor is meaningful.
 6. **No production guarantees.** There is no threat model, no adversarial robustness claim, no monitoring SLA, and no claim of frontier-model coverage.
-7. **Attribution and lineage are preserved.** The original experimental code remains largely intact; v0.2.0 is a harness and correctness revision, not a rewrite of the research idea.
+7. **Attribution and lineage are preserved.** The original experimental code remains largely intact; v0.2.1 is a harness, correctness, and integration revision, not a rewrite of the research idea.
 
 ## Governance and next issues to watch
 

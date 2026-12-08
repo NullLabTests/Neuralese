@@ -1,9 +1,32 @@
+"""Legacy end-to-end training attempt (historical reference, not runnable).
+
+This file is intentionally quarantined. It targets an older `IdeaCodebook`
+constructor, imports a text decoder that does not exist, and calls a dataloader
+factory that was removed. Running it prints this explanation instead of an
+ImportError.
+
+See `experimental/README.md` for what is missing and which pieces still work.
+"""
+
+import sys
+
+if __name__ == "__main__":
+    sys.stderr.write(
+        "experimental/legacy_train.py is a historical snapshot and does not run.\n"
+        "There is no supported training command yet: the text decoder is missing\n"
+        "and this script predates the current config-based IdeaCodebook API.\n"
+        "Use the CLI harness instead: neuralese encode / fidelity / info.\n"
+    )
+    raise SystemExit(2)
+
+# --- original experimental code below (kept for context) -------------------
 import torch
 import torch.nn.functional as F
 from dataloader import make_squad_dataloader
 from model import IdeaCodebook, IdeaEncoder, IdeaDecoder
 from optimizer import CosineOptimizer, codebook_loss, train
 from datasets import load_dataset
+
 
 
 # -------------------------------------------------------------

@@ -33,6 +33,9 @@ LOGGER = logging.getLogger("neuralese")
 
 CHECKPOINT_FORMAT = "neuralese-checkpoint-v1"
 CONFIG_VERSION = 1
+# Stable envelope version for the JSON CLI / tool contract. External harnesses
+# can branch on this instead of guessing from CLI output.
+SCHEMA_VERSION = "neuralese.tool.v1"
 DEFAULT_TOKENIZER_ENV = "NEURALESE_TOKENIZER"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -345,14 +348,67 @@ def build_model(
 
 
 def _calibration_text() -> str:
+    # Long enough that ``initialize_from_data`` sees more samples than codebook
+    # entries. This matters for the demo: a few dozen query steps make the
+    # seeded codebooks full of duplicates.
     return (
         "Neuralese is the informal name for information carried in continuous "
         "latent states rather than readable tokens. This harness externalizes a "
         "residual stream through residual vector quantization so researchers can "
-        "inspect, reconstruct, and red-team the resulting codes. The bundled "
-        "dummy model is untrained: its codes are real RVQ outputs, but they carry "
-        "no learned semantics. Train a checkpoint before drawing conclusions."
+        "inspect, reconstruct, and red-team the resulting codes. "
+        "Residual vector quantization maps a continuous activation onto a stack "
+        "of codebooks, where each level quantizes the residual left by the "
+        "previous level. The first level captures the dominant direction, and "
+        "later levels capture progressively smaller corrections. "
+        "The bundled dummy model is untrained: its codes are real RVQ outputs, "
+        "but they carry no learned semantics. Train a checkpoint before drawing "
+        "conclusions about what any particular code means. A monitor can inspect "
+        "the codes, reconstruct the latent, and measure how much information "
+        "survives quantization, but those measurements are diagnostics rather "
+        "than proof of semantic content. Multi-agent systems can exchange hidden "
+        "states directly, yet that channel is harder to audit than text. The goal "
+        "of this harness is measurement, not a claim that any deployed model uses "
+        "this exact scheme. Calibration only makes the codebook scale sensible; "
+        "it does not train the encoder."
     )
+
+
+@torch.no_grad()
+def stabilize_dummy_encoder(model) -> None:
+    """Give an untrained query-attention block a deterministic self-attention init.
+
+    A randomly initialized softmax attention over the whole sequence tends to
+    average every position, so every query step collapses to nearly the same
+    vector. That is a property of the untrained encoder, not of RVQ, but it makes
+    the first-run demo look broken: all query steps receive code 0.
+
+    This initialization makes the final query layer attend to its own position
+    (q and k projections are identity-like), so the dummy model exposes real
+    variation from the backbone instead of a constant average. It adds no learned
+    semantics and does not train the encoder. Trained checkpoints are never
+    touched; this function is only used when building the demo model.
+    """
+    final = model.encoder.final_layer
+    dim = final.q_proj.in_features
+    eye = torch.eye(dim, device=final.q_proj.weight.device, dtype=final.q_proj.weight.dtype)
+    final.q_proj.weight.copy_(eye)
+    if final.q_proj.bias is not None:
+        final.q_proj.bias.zero_()
+    # GQA key/value projections can be narrower than the model width, so map the
+    # first ``out_features`` rows onto the matching input coordinates.
+    for proj in (final.k_proj, final.v_proj):
+        out = proj.out_features
+        proj.weight.zero_()
+        for row in range(out):
+            proj.weight[row, row % dim] = 1.0
+        if proj.bias is not None:
+            proj.bias.zero_()
+    final.o_proj.weight.copy_(eye)
+    if final.o_proj.bias is not None:
+        final.o_proj.bias.zero_()
+    # Keep the FFN as a small perturbation rather than a dominant random map.
+    for parameter in final.ffn.parameters():
+        parameter.mul_(0.1)
 
 
 def calibrate_dummy_model(
@@ -400,19 +456,25 @@ def build_demo_bundle(
     tokenizer_info = load_tokenizer(tokenizer_path)
     config = default_config()
     config.seed = int(seed)
-    # A smaller codebook makes the untrained demo visibly multi-level instead
-    # of collapsing every step onto one or two codes. Trained checkpoints can
-    # use any codebook size.
+    # A 64-entry codebook and two RVQ levels keep the untrained demo legible:
+    # more levels mostly quantize numerical noise once the first level has
+    # captured the dominant direction. Trained checkpoints can use any size.
     config.codebook_size = 64
+    config.num_quantizers = 2
+    # One query per token makes the demo's codes track the input instead of a
+    # heavily pooled summary. The trained path uses compress_ratio from config.
+    config.compress_ratio = 1
     config.vocab_size = tokenizer_info.vocab_size
     config.query_token_id = tokenizer_info.query_token_id
     config.pad_token_id = tokenizer_info.pad_token_id
 
     resolved = resolve_device(str(device))
     model = build_model(config, tokenizer_info, device=resolved, seed=seed)
+    stabilize_dummy_encoder(model)
     meta: Dict[str, Any] = {
         "source": "dummy",
         "calibrated": False,
+        "stabilized": True,
         "seed": int(seed),
         "device": str(resolved),
     }
@@ -1041,3 +1103,46 @@ def encoding_summary(result: EncodingResult) -> Dict[str, Any]:
             result.quantized[valid].norm(dim=-1).mean().item()
         ) if bool(valid.any()) else 0.0,
     }
+
+
+def model_info(
+    config: "NeuraleseConfig",
+    tokenizer_info: "TokenizerInfo",
+    meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Stable, JSON-serializable model metadata for the CLI and tool contract."""
+    return {
+        "source": meta.get("source", "unknown"),
+        "checkpoint": meta.get("path"),
+        "calibrated": bool(meta.get("calibrated", False)),
+        "stabilized": bool(meta.get("stabilized", False)),
+        "device": meta.get("device"),
+        "tokenizer": tokenizer_info.source,
+        "tokenizer_vocab_size": tokenizer_info.vocab_size,
+        "vocab_size": config.vocab_size,
+        "hidden_size": config.hidden_size,
+        "num_hidden_layers": config.num_hidden_layers,
+        "codebook_size": config.codebook_size,
+        "num_quantizers": config.num_quantizers,
+        "compress_ratio": config.compress_ratio,
+        "bandwidth_bits_per_step": config.bandwidth_bits_per_step,
+        "seed": config.seed,
+    }
+
+
+def quantizer_stats(model, config: "NeuraleseConfig") -> List[Dict[str, Any]]:
+    """Per-level code norm and EMA-mass diagnostics."""
+    quant = model.quantizer.embeddings.detach().cpu()
+    cluster = model.quantizer.ema_cluster_size.detach().cpu()
+    rows = []
+    for level in range(config.num_quantizers):
+        vectors = quant[level]
+        rows.append(
+            {
+                "level": level,
+                "mean_norm": float(vectors.norm(dim=-1).mean().item()),
+                "std": float(vectors.std().item()),
+                "codes_with_ema_mass": int((cluster[level] > 0).sum().item()),
+            }
+        )
+    return rows

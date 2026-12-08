@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Neuralese: externalized residual-stream codebooks for monitorability and experimentation"
+abstract: >-
+  A research harness that maps text through a real IdeaEncoder -> IdeaRVQ path
+  and exposes the resulting residual vector quantization codes through a Python
+  API, a CLI, and an MCP server. Reconstruction and fidelity are latent-space
+  only; the bundled demo model is untrained.
+type: software
+license: MIT
+version: 0.2.1
+date-released: "2026-12-08"
+repository-code: "https://github.com/NullLabTests/Neuralese"
+url: "https://github.com/NullLabTests/Neuralese"
+keywords:
+  - neuralese
+  - latent-reasoning
+  - residual-vector-quantization
+  - interpretability
+  - ai-safety
+authors:
+  - name: "NullLabTests"

@@ -8,29 +8,37 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-NEURALESE="${NEURALESE:-neuralese}"
+NEURALESE="${NEURALESE:-}"
+if [[ -n "$NEURALESE" ]]; then
+  read -r -a CLI <<< "$NEURALESE"
+elif command -v neuralese >/dev/null 2>&1; then
+  CLI=(neuralese)
+else
+  # Fallback for a source checkout without the venv on PATH.
+  CLI=(python -m neuralese.cli)
+fi
 CHECKPOINT="${TMPDIR:-/tmp}/neuralese_example_checkpoint.pt"
 
 echo "== create an untrained demo checkpoint =="
-"$NEURALESE" checkpoint --output "$CHECKPOINT" --tokenizer bytes
+"${CLI[@]}" checkpoint --output "$CHECKPOINT" --tokenizer bytes
 
 echo
 echo "== encode through the checkpoint =="
-"$NEURALESE" encode "Neuralese externalizes the residual stream." \
+"${CLI[@]}" encode "Neuralese externalizes the residual stream." \
   --checkpoint "$CHECKPOINT" --flat
 
 echo
 echo "== inspect a code tuple =="
-"$NEURALESE" inspect --codes 40,9,7,4 --checkpoint "$CHECKPOINT"
+"${CLI[@]}" inspect --codes 40,9,7,4 --checkpoint "$CHECKPOINT"
 
 echo
 echo "== reconstruct a latent =="
-"$NEURALESE" reconstruct --text "Decode these codes back into a vector." \
+"${CLI[@]}" reconstruct --text "Decode these codes back into a vector." \
   --checkpoint "$CHECKPOINT" --output "${TMPDIR:-/tmp}/neuralese_latent.pt"
 
 echo
 echo "== fidelity =="
-"$NEURALESE" fidelity --text "How much latent information survives RVQ?" \
+"${CLI[@]}" fidelity --text "How much latent information survives RVQ?" \
   --checkpoint "$CHECKPOINT"
 
 echo

@@ -14,6 +14,9 @@ Examples
     neuralese reconstruct --text "latent reconstruction" --output /tmp/latent.pt
     neuralese fidelity --text "example sequence"
     neuralese checkpoint --output /tmp/neuralese_demo.pt
+    neuralese schema --json
+    neuralese call neuralese_encode --arguments '{"text": "hello"}'
+    neuralese skill --copy-to .opencode/skill/neuralese
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
 from .runtime import (
+    SCHEMA_VERSION,
     NeuraleseError,
     build_demo_bundle,
     codebook_usage,
@@ -38,7 +42,9 @@ from .runtime import (
     json_default,
     level_contribution_norms,
     load_or_build,
+    model_info,
     parse_codes,
+    quantizer_stats,
     reconstruction_metrics,
     save_checkpoint,
 )
@@ -99,9 +105,9 @@ def _common_parser() -> argparse.ArgumentParser:
 
 
 def _configure_logging(args: argparse.Namespace) -> None:
-    if args.quiet:
+    if getattr(args, "quiet", False):
         level = logging.ERROR
-    elif args.verbose >= 2:
+    elif getattr(args, "verbose", 0) >= 2:
         level = logging.DEBUG
     else:
         level = logging.INFO
@@ -116,25 +122,6 @@ def _configure_logging(args: argparse.Namespace) -> None:
 def _truncate(text: str, width: int = 100) -> str:
     text = " ".join(text.split())
     return text if len(text) <= width else text[: width - 1] + "…"
-
-
-def _model_info(config, tokenizer_info, meta: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "source": meta.get("source", "unknown"),
-        "checkpoint": meta.get("path"),
-        "calibrated": bool(meta.get("calibrated", False)),
-        "device": meta.get("device"),
-        "tokenizer": tokenizer_info.source,
-        "tokenizer_vocab_size": tokenizer_info.vocab_size,
-        "vocab_size": config.vocab_size,
-        "hidden_size": config.hidden_size,
-        "num_hidden_layers": config.num_hidden_layers,
-        "codebook_size": config.codebook_size,
-        "num_quantizers": config.num_quantizers,
-        "compress_ratio": config.compress_ratio,
-        "bandwidth_bits_per_step": config.bandwidth_bits_per_step,
-        "seed": config.seed,
-    }
 
 
 def _header(config, tokenizer_info, meta: Dict[str, Any]) -> str:
@@ -165,9 +152,16 @@ def _load(args: argparse.Namespace):
     return model, config, tokenizer_info, meta
 
 
+def _envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Wrap every JSON response in a stable, versioned envelope."""
+    if "schema_version" in payload:
+        return payload
+    return {"schema_version": SCHEMA_VERSION, **payload}
+
+
 def _emit(payload: Dict[str, Any], human_lines: Sequence[str], as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, indent=2, default=json_default))
+        print(json.dumps(_envelope(payload), indent=2, default=json_default))
     else:
         print("\n".join(human_lines))
 
@@ -176,7 +170,10 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> Path:
     path = Path(path).expanduser()
     if path.parent and not path.parent.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, default=json_default), encoding="utf-8")
+    path.write_text(
+        json.dumps(_envelope(payload), indent=2, default=json_default),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -204,7 +201,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
         max_length=args.max_length,
     )
     summary = encoding_summary(result)
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
     payload = {"command": "encode", "model": info, "result": summary}
 
     flat: List[int] = [int(code) for row in summary["codes"] for code in row]
@@ -238,7 +235,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     model, config, tokenizer_info, meta = _load(args)
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
 
     if args.text is not None:
         result = encode_text(
@@ -346,7 +343,7 @@ def _save_latent(path: Path, codes, latent, config, meta: Dict[str, Any]) -> Pat
 
 def cmd_reconstruct(args: argparse.Namespace) -> int:
     model, config, tokenizer_info, meta = _load(args)
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
     metrics = None
     valid_mask = None
 
@@ -431,7 +428,7 @@ def cmd_fidelity(args: argparse.Namespace) -> int:
     decoded = decode_codes(model, result.codes[0])
     metrics = reconstruction_metrics(result.compressed, decoded, result.valid_mask)
     usage = codebook_usage(result.codes[0], config.codebook_size)
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
     payload = {
         "command": "fidelity",
         "model": info,
@@ -485,7 +482,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         "seed": args.seed,
     }
     saved = save_checkpoint(args.output, model, config, tokenizer_info, payload_meta)
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
     payload = {
         "command": "checkpoint",
         "output": str(saved),
@@ -506,27 +503,15 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 def cmd_info(args: argparse.Namespace) -> int:
     model, config, tokenizer_info, meta = _load(args)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    quant = model.quantizer.embeddings.detach().cpu()
-    quantizer_stats = []
-    for level in range(config.num_quantizers):
-        vectors = quant[level]
-        nonzero = int((model.quantizer.ema_cluster_size[level].detach().cpu() > 0).sum().item())
-        quantizer_stats.append(
-            {
-                "level": level,
-                "mean_norm": float(vectors.norm(dim=-1).mean().item()),
-                "std": float(vectors.std().item()),
-                "codes_with_ema_mass": nonzero,
-            }
-        )
+    stats = quantizer_stats(model, config)
 
-    info = _model_info(config, tokenizer_info, meta)
+    info = model_info(config, tokenizer_info, meta)
     payload = {
         "command": "info",
         "model": info,
         "parameter_count": int(parameter_count),
         "config": config.to_dict(),
-        "quantizer": quantizer_stats,
+        "quantizer": stats,
         "metadata": meta,
     }
     human = [
@@ -536,7 +521,7 @@ def cmd_info(args: argparse.Namespace) -> int:
         f"({config.num_quantizers} levels x log2({config.codebook_size})).",
         "Quantizer levels:",
     ]
-    for row in quantizer_stats:
+    for row in stats:
         human.append(
             f"  level {row['level']}: mean code norm={row['mean_norm']:.4f}, "
             f"std={row['std']:.4f}, codes with EMA mass={row['codes_with_ema_mass']}"
@@ -554,6 +539,93 @@ def cmd_info(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Parser / entry point
 # ---------------------------------------------------------------------------
+
+
+def cmd_schema(args: argparse.Namespace) -> int:
+    from .tool import tool_schemas
+
+    payload = {"command": "schema", **tool_schemas(args.format)}
+    if args.output:
+        _write_json(args.output, payload)
+    if args.json_output:
+        _emit(payload, [], True)
+    else:
+        tools = payload["tools"]
+        names = [
+            tool.get("function", tool).get("name") for tool in tools
+        ]
+        human = [
+            f"Schema: {payload['schema_version']} | format={payload['format']} | "
+            f"{len(tools)} tool(s)",
+            *[f"  - {name}" for name in names],
+            "Full JSON: neuralese schema --json",
+        ]
+        if args.output:
+            human.append(f"Written to: {Path(args.output).expanduser()}")
+        _emit(payload, human, False)
+    return 0
+
+
+def cmd_call(args: argparse.Namespace) -> int:
+    from .tool import NeuraleseTool
+
+    try:
+        if args.arguments_file:
+            raw = Path(args.arguments_file).expanduser().read_text(encoding="utf-8")
+        else:
+            raw = args.arguments or "{}"
+        arguments = json.loads(raw)
+    except FileNotFoundError as exc:
+        raise NeuraleseError(f"Arguments file not found: {exc.filename}") from exc
+    except json.JSONDecodeError as exc:
+        raise NeuraleseError(f"--arguments is not valid JSON: {exc}") from exc
+
+    tool = NeuraleseTool(
+        checkpoint=args.checkpoint,
+        tokenizer=args.tokenizer,
+        device=args.device,
+        seed=args.seed,
+        config_path=args.config,
+        calibrate=not args.no_calibration,
+    )
+    payload = tool.call(args.name, arguments)
+    if args.output:
+        _write_json(args.output, payload)
+    # Tool calls are JSON-first; the human mode intentionally points at --json
+    # rather than inventing a second report format.
+    _emit(payload, [], True)
+    return 0
+
+
+def cmd_skill(args: argparse.Namespace) -> int:
+    from importlib.resources import files
+
+    manifest = files("neuralese").joinpath("skill/SKILL.md")
+    if not manifest.is_file():
+        raise NeuraleseError(
+            "The bundled skill manifest is missing. Reinstall the package or "
+            "use a source checkout."
+        )
+    if args.copy_to:
+        destination = Path(args.copy_to).expanduser()
+        destination.mkdir(parents=True, exist_ok=True)
+        target = destination / "SKILL.md"
+        target.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"Installed skill manifest -> {target}")
+        return 0
+    path = str(manifest)
+    if args.print_contents:
+        print(manifest.read_text(encoding="utf-8"))
+    elif args.json_output:
+        _emit(
+            {"command": "skill", "path": path},
+            [],
+            True,
+        )
+    else:
+        print(f"Skill manifest: {path}")
+        print(f"Install it with: neuralese skill --copy-to .opencode/skill/neuralese")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -632,6 +704,72 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show model, tokenizer, and quantizer configuration.",
     )
     info.set_defaults(func=cmd_info)
+
+    schema = subparsers.add_parser(
+        "schema",
+        help="Print the tool schema for external agent harnesses (OpenAI/MCP/JSON).",
+    )
+    schema.add_argument(
+        "--format",
+        choices=("openai", "mcp", "json"),
+        default="openai",
+        help="Schema dialect (default: openai).",
+    )
+    schema.add_argument("--output", type=Path, default=None, help="Write the schema as JSON.")
+    schema.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit the full schema as JSON.",
+    )
+    schema.set_defaults(func=cmd_schema)
+
+    call = subparsers.add_parser(
+        "call",
+        parents=[_common_parser()],
+        help="Call one tool by name with JSON arguments (the harness-facing surface).",
+    )
+    call.add_argument(
+        "name",
+        help="Tool name, e.g. neuralese_encode (a leading 'neuralese.' is accepted).",
+    )
+    call.add_argument(
+        "--arguments",
+        default=None,
+        help='JSON object of arguments, e.g. \'{"text": "hello"}\'.',
+    )
+    call.add_argument(
+        "--arguments-file",
+        type=Path,
+        default=None,
+        help="Read the JSON argument object from a file.",
+    )
+    call.add_argument("--output", type=Path, default=None, help="Write the result as JSON.")
+    call.set_defaults(func=cmd_call)
+
+    skill = subparsers.add_parser(
+        "skill",
+        help="Locate or install the agent skill manifest for external harnesses.",
+    )
+    skill.add_argument(
+        "--copy-to",
+        type=Path,
+        default=None,
+        help="Install SKILL.md into this skill directory.",
+    )
+    skill.add_argument(
+        "--print",
+        dest="print_contents",
+        action="store_true",
+        help="Print the manifest contents.",
+    )
+    skill.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Print the manifest path as JSON.",
+    )
+    skill.set_defaults(func=cmd_skill)
 
     return parser
 

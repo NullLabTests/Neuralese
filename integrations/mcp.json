@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "neuralese": {
+      "command": "python",
+      "args": ["-m", "neuralese.mcp_server", "--tokenizer", "bytes"]
+    }
+  }
+}
